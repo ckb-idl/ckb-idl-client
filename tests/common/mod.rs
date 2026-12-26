@@ -44,16 +44,21 @@ pub fn arb_witness_field() -> impl Strategy<Value = WitnessField> {
 }
 
 pub fn arb_idl_document() -> impl Strategy<Value = IdlDocument> {
-    proptest::collection::vec(arb_witness_field(), 0..10).prop_map(|witness| IdlDocument {
-        idl_version: "0.1.0".to_string(),
-        interfaces: vec![IdlInterface {
-            id: "lock_witness".to_string(),
-            kind: InterfaceKind::WitnessArgsLock,
-            encoding: EncodingProfile {
-                id: "ckb-idl-linear-0.1.0".to_string(),
-            },
-            fields: witness,
-        }],
+    proptest::collection::vec(arb_witness_field(), 0..10).prop_map(|mut witness| {
+        for (index, field) in witness.iter_mut().enumerate() {
+            field.name = format!("field_{index}");
+        }
+        IdlDocument {
+            idl_version: "0.1.0".to_string(),
+            interfaces: vec![IdlInterface {
+                id: "lock_witness".to_string(),
+                kind: InterfaceKind::WitnessArgsLock,
+                encoding: EncodingProfile {
+                    id: "ckb-idl-linear-0.1.0".to_string(),
+                },
+                fields: witness,
+            }],
+        }
     })
 }
 

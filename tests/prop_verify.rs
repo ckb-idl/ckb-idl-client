@@ -4,6 +4,27 @@ use ckb_idl_client::{IdlClient, IdlError};
 use proptest::prelude::*;
 use sha2::Digest;
 
+#[test]
+fn verify_binding_validates_the_complete_byte_relationship() {
+    let idl_json_bytes = serde_json_canonicalizer::to_vec(&serde_json::json!({
+        "idl_version": "0.1.0",
+        "interfaces": [{
+            "encoding": { "id": "ckb-idl-linear-0.1.0" },
+            "fields": [],
+            "id": "lock_witness",
+            "kind": "witness_args.lock"
+        }]
+    }))
+    .expect("minimal IDL is canonicalisable");
+    let code_cell_data = common::trailer_one(&idl_json_bytes, None, b"clean-executable");
+
+    let report = IdlClient::verify_binding(&code_cell_data, &idl_json_bytes)
+        .expect("complete binding should verify");
+
+    assert_eq!(report.clean_executable_bytes, b"clean-executable".len());
+    assert_eq!(report.bound_code_data_bytes, code_cell_data.len());
+}
+
 // Property 2: Verify succeeds when hash matches.
 // For any valid IdlDocument and any prefix bytes, constructing code_cell_data
 // as prefix ++ Binding Trailer 1 must make verify return Ok(()).

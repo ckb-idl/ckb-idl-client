@@ -15,7 +15,7 @@ pub mod interface;
 /// IDL documents and the ordered client object model.
 pub mod types;
 
-pub use crate::client::IdlClient;
+pub use crate::client::{BindingVerificationReport, IdlClient};
 pub use crate::error::IdlError;
 pub use crate::types::{
     DecodedField, DecodedValue, IdlDocument, IdlInterface, InterfaceKind, SigningInfo,

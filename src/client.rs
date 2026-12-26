@@ -13,6 +13,30 @@ const IDL_TRAILER_FLAGS: u8 = 0;
 const IDL_TRAILER_PAYLOAD_LEN: usize = 34;
 const IDL_TRAILER_LEN: usize = IDL_TRAILER_PAYLOAD_LEN + 4 + IDL_TRAILER_MAGIC.len();
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BindingTrailer {
+    idl_sha256: [u8; 32],
+}
+
+/// Evidence returned after verifying a complete executable/IDL binding.
+///
+/// The report describes only the local byte relationship. It does not prove
+/// that `bound_code_data` came from a particular CKB script or that the IDL was
+/// authored by the publisher named by a Registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindingVerificationReport {
+    /// SHA-256 of the exact canonical IDL bytes supplied to the verifier.
+    pub idl_sha256: [u8; 32],
+    /// Number of bytes before the Binding Trailer 1 suffix.
+    pub clean_executable_bytes: usize,
+    /// Total number of bytes in the bound code-cell data.
+    pub bound_code_data_bytes: usize,
+    /// Binding Trailer 1 version.
+    pub trailer_version: u8,
+    /// Binding Trailer 1 flags.
+    pub trailer_flags: u8,
+}
+
 /// Computes the raw SHA-256 digest used by the IDL binding trailer.
 fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -107,6 +131,30 @@ impl IdlClient {
         Ok(self.cache.get(&code_hash).expect("just inserted"))
     }
 
+    /// Verifies a complete bound executable against exact canonical IDL bytes.
+    ///
+    /// This is the byte-oriented boundary shared by Registry consumers and the
+    /// CLI. It validates the Binding Trailer 1 framing, canonical IDL bytes,
+    /// digest commitment, and IDL document schema. It does not perform network
+    /// access or establish the CKB code-hash lookup relation.
+    pub fn verify_binding(
+        bound_code_data: &[u8],
+        idl_bytes: &[u8],
+    ) -> Result<BindingVerificationReport> {
+        Self::verify_commitment(idl_bytes, bound_code_data)?;
+        let document = Self::parse_document(idl_bytes)?;
+        document.validate()?;
+        let parsed = Self::parse_binding_trailer(bound_code_data)?;
+
+        Ok(BindingVerificationReport {
+            idl_sha256: parsed.idl_sha256,
+            clean_executable_bytes: bound_code_data.len() - IDL_TRAILER_LEN,
+            bound_code_data_bytes: bound_code_data.len(),
+            trailer_version: IDL_TRAILER_VERSION,
+            trailer_flags: IDL_TRAILER_FLAGS,
+        })
+    }
+
     /// Parses one complete IDL JSON document without verifying a commitment.
     ///
     /// Trailing non-whitespace input is rejected. A successfully parsed document
@@ -142,6 +190,30 @@ impl IdlClient {
     /// establish that the supplied code-cell data corresponds to a CKB script's
     /// `code_hash`.
     pub fn verify_commitment(idl_bytes: &[u8], code_cell_data: &[u8]) -> Result<()> {
+        let trailer = Self::parse_binding_trailer(code_cell_data)?;
+
+        if idl_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return Err(IdlError::NonCanonicalDocument);
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(idl_bytes)?;
+        let canonical = serde_json_canonicalizer::to_vec(&parsed)
+            .expect("serde_json::Value is canonicalisable");
+        if canonical.as_slice() != idl_bytes {
+            return Err(IdlError::NonCanonicalDocument);
+        }
+
+        let computed = sha256(idl_bytes);
+        if computed != trailer.idl_sha256 {
+            return Err(IdlError::HashMismatch {
+                computed: hex::encode(computed),
+                expected: hex::encode(trailer.idl_sha256),
+            });
+        }
+
+        Ok(())
+    }
+
+    fn parse_binding_trailer(code_cell_data: &[u8]) -> Result<BindingTrailer> {
         if code_cell_data.len() < IDL_TRAILER_LEN {
             return Err(IdlError::InsufficientData {
                 actual: code_cell_data.len(),
@@ -187,26 +259,9 @@ impl IdlClient {
             });
         }
 
-        if idl_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            return Err(IdlError::NonCanonicalDocument);
-        }
-        let parsed: serde_json::Value = serde_json::from_slice(idl_bytes)?;
-        let canonical = serde_json_canonicalizer::to_vec(&parsed)
-            .expect("serde_json::Value is canonicalisable");
-        if canonical.as_slice() != idl_bytes {
-            return Err(IdlError::NonCanonicalDocument);
-        }
-
-        let computed = sha256(idl_bytes);
-        let expected = &payload[2..34];
-        if computed.as_slice() != expected {
-            return Err(IdlError::HashMismatch {
-                computed: hex::encode(computed),
-                expected: hex::encode(expected),
-            });
-        }
-
-        Ok(())
+        let mut idl_sha256 = [0_u8; 32];
+        idl_sha256.copy_from_slice(&payload[2..]);
+        Ok(BindingTrailer { idl_sha256 })
     }
 
     /// Compatibility wrapper around [`IdlClient::verify_and_cache`].
@@ -1388,6 +1443,19 @@ mod tests {
         data
     }
 
+    fn canonical_minimal_idl() -> Vec<u8> {
+        serde_json_canonicalizer::to_vec(&serde_json::json!({
+            "idl_version": "0.1.0",
+            "interfaces": [{
+                "encoding": { "id": "ckb-idl-linear-0.1.0" },
+                "fields": [],
+                "id": "lock_witness",
+                "kind": "witness_args.lock"
+            }]
+        }))
+        .expect("minimal IDL is canonicalisable")
+    }
+
     #[test]
     fn verifies_binding_trailer_one() {
         let idl = br#"{"idl_version":"0.1.0","interfaces":[]}"#;
@@ -1424,6 +1492,31 @@ mod tests {
         assert!(matches!(
             IdlClient::verify_commitment(pretty, &code),
             Err(IdlError::NonCanonicalDocument)
+        ));
+    }
+
+    #[test]
+    fn verify_binding_returns_local_evidence() {
+        let idl = canonical_minimal_idl();
+        let code = bind_for_test(&idl);
+
+        let report = IdlClient::verify_binding(&code, &idl).expect("binding is valid");
+
+        assert_eq!(report.idl_sha256, sha256(&idl));
+        assert_eq!(report.clean_executable_bytes, b"clean-elf".len());
+        assert_eq!(report.bound_code_data_bytes, code.len());
+        assert_eq!(report.trailer_version, IDL_TRAILER_VERSION);
+        assert_eq!(report.trailer_flags, IDL_TRAILER_FLAGS);
+    }
+
+    #[test]
+    fn verify_binding_rejects_schema_invalid_idl_even_when_digest_matches() {
+        let idl = br#"{"idl_version":"0.1.0","interfaces":[]}"#;
+        let code = bind_for_test(idl);
+
+        assert!(matches!(
+            IdlClient::verify_binding(&code, idl),
+            Err(IdlError::MissingLockWitnessInterface)
         ));
     }
 }

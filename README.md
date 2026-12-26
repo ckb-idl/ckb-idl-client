@@ -99,6 +99,14 @@ The complete trailer is 46 bytes. Verification rejects unknown versions,
 unknown flags, incorrect payload lengths, incorrect magic, noncanonical JSON,
 and digest mismatches.
 
+For a complete local binding check, use `IdlClient::verify_binding` with the
+exact bound code-cell data and exact frozen IDL bytes. It validates the trailer,
+canonical IDL bytes, IDL document schema, and digest commitment, returning a
+`BindingVerificationReport` with the digest and byte-size evidence. This is a
+byte-level check only: it does not prove that the data came from a particular
+CKB code hash or that a publisher authored the IDL. `verify_commitment` remains
+available as the lower-level digest-and-trailer primitive.
+
 Commitment tooling must preserve the frozen canonical IDL bytes. It must not
 pretty-print, trim, or silently reserialize the document before hashing.
 
